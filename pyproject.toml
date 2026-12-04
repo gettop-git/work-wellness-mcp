@@ -1,0 +1,15 @@
+[project]
+name = "work-wellness-mcp"
+version = "1.0.0"
+description = "Local MCP server that tracks a healthy work rhythm and helps Claude suggest well-earned breaks"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["mcp>=1.9,<3", "pydantic>=2.6", "python-dotenv>=1.0"]
+
+[project.optional-dependencies]
+tracker = ["pywin32>=306; sys_platform == 'win32'", "psutil>=5.9", "pynput>=1.7", "plyer>=2.1"]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

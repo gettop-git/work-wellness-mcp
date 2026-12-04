@@ -1,0 +1,5 @@
+# Background tracker (Windows only). Install in addition to requirements.txt.
+pywin32>=306; sys_platform == "win32"
+psutil>=5.9
+pynput>=1.7
+plyer>=2.1
