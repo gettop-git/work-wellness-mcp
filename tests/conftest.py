@@ -17,11 +17,19 @@ T0 = dt.datetime.combine(DAY, dt.time(9, 0)).timestamp()
 
 
 def work(start: float, minutes: float, app: str = "code.exe", keys: int = 10, backspaces: int = 1,
-         clicks: int = 1, interval: int = 5) -> list[Sample]:
-    """Active samples covering [start, start + minutes)."""
+         clicks: int = 1, interval: int = 5, every: int = 1) -> list[Sample]:
+    """Samples covering [start, start + minutes).
+
+    every=N: only one sample in N has input, the others are idle (reading,
+    thinking), as the real tracker records them.
+    """
     name = app.removesuffix(".exe")
-    return [Sample(start + (i + 1) * interval, name, categorize(app), keys, backspaces, clicks, 0, 5)
-            for i in range(int(minutes * 60 // interval))]
+    out = []
+    for i in range(int(minutes * 60 // interval)):
+        busy = i % every == every - 1
+        out.append(Sample(start + (i + 1) * interval, name, categorize(app), keys if busy else 0,
+                          backspaces if busy else 0, clicks if busy else 0, 0, 5 if busy else 0))
+    return out
 
 
 def end_of(samples: list[Sample]) -> float:
@@ -52,4 +60,4 @@ def settings(tmp_path) -> Settings:
 def mail_settings(tmp_path) -> Settings:
     return Settings(db_path=tmp_path / "activity.db", smtp_host="smtp.test", smtp_port=587,
                     smtp_username="me@test", smtp_password="secret", report_to_email="me@test",
-                    report_hour=18)
+                    report_hour=9)  # morning mode (the default): yesterday's report from 09:00

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -42,6 +43,10 @@ class Settings(BaseModel):
     db_path: Path = PROJECT_ROOT / "data" / "activity.db"
     retention_days: int = Field(60, ge=1, le=3650)
 
+    # The work day starts at this hour, so work after midnight belongs to the
+    # previous day (a night session at 01:00 is part of "yesterday").
+    day_start_hour: int = Field(4, ge=0, le=12)
+
     # Tracking rhythm
     sample_interval_sec: int = Field(5, ge=1, le=60)
     idle_gap_min: int = Field(5, ge=1, le=60, description="Inactivity longer than this is a break.")
@@ -56,9 +61,16 @@ class Settings(BaseModel):
     # Notifications from the tracker
     notifications_enabled: bool = True
     notify_cooldown_min: int = Field(20, ge=1, le=240)
+    notify_backoff: float = Field(1.5, ge=1.0, le=4.0, description="Cooldown grows by this after each ignored reminder.")
+    notify_max_per_streak: int = Field(3, ge=0, le=50, description="Reminders per work streak; 0 = no limit.")
 
     # Daily e-mail report
-    report_hour: int = Field(18, ge=0, le=23)
+    # morning: the report of the previous (complete) work day, from REPORT_HOUR the next day.
+    # evening: today's report from REPORT_HOUR (work done later that evening is not included).
+    report_mode: Literal["morning", "evening"] = "morning"
+    report_hour: int = Field(9, ge=0, le=23)
+    min_report_active_min: int = Field(30, ge=0, le=600, description="Shorter days get no automatic e-mail.")
+    short_day_min: int = Field(60, ge=0, le=600, description="Shorter days get no score.")
     report_to_email: str = ""
     from_email: str = ""
     smtp_host: str = ""
@@ -69,6 +81,7 @@ class Settings(BaseModel):
     smtp_timeout_sec: int = Field(20, ge=1, le=120)
 
     user_name: str = ""
+    user_gender: Literal["female", "male"] = "female"  # grammatical form of the Hebrew texts
 
     @property
     def email_configured(self) -> bool:
@@ -89,6 +102,8 @@ def build_settings(env_file: Path | None = None) -> Settings:
             continue
         if name == "ignored_apps":
             values[name] = _env_list(raw)
+        elif name in ("report_mode", "user_gender"):
+            values[name] = raw.strip().lower()
         elif field.annotation is bool:
             values[name] = raw.strip().lower() in ("1", "true", "yes", "on")
         else:

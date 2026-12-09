@@ -120,7 +120,7 @@ def test_report_not_configured(db, settings):
 def test_report_sent_and_marked(db, mail_settings):
     db.insert_samples(work(T0, 65) + work(T0 + 75 * 60, 30))
     reports = make_reports(db, mail_settings)
-    res = reports.send(DayIn(date=DAY))
+    res = reports.send(DayIn(date=DAY), automatic=True)
     assert res.ok and len(FakeSMTP.sent) == 1 and db.report_done(DAY)
     msg = FakeSMTP.sent[0]
     assert "ציון" in msg["Subject"]
@@ -140,3 +140,47 @@ def test_report_smtp_failure_is_explained_without_secrets(db, mail_settings):
 def test_summary_no_data_for_empty_day(db, settings):
     res = make_reports(db, settings).get_summary(DayIn(date=DAY - dt.timedelta(days=3)))
     assert not res.ok and res.error.code == "no_data"
+
+
+def test_manual_send_does_not_cancel_the_automatic_report(db, mail_settings):
+    """Issue #6: a report sent on request at noon must not stop the full report."""
+    db.insert_samples(work(T0, 65))
+    reports = make_reports(db, mail_settings)
+    assert reports.send(DayIn(date=DAY)).ok
+    assert db.report_status(DAY) == "manual" and not db.report_done(DAY)
+    assert reports.send(DayIn(date=DAY), automatic=True).ok
+    assert db.report_status(DAY) == "sent" and db.report_done(DAY)
+    reports.send(DayIn(date=DAY))  # a later manual send keeps the day marked as done
+    assert db.report_status(DAY) == "sent"
+
+
+def test_short_day_has_no_score_and_no_harsh_text(db, mail_settings):
+    """Issue #1: 22 minutes of work got "18/100" and "a busy day"."""
+    db.insert_samples(work(T0, 22))
+    reports = make_reports(db, mail_settings)
+    summary = reports.get_summary(DayIn(date=DAY))
+    assert summary.ok and summary.data["short_day"] and summary.data["wellness_score"] is None
+    assert summary.data["achievements"] == [] and summary.data["tips"] == []
+    assert reports.send(DayIn(date=DAY)).ok
+    msg = FakeSMTP.sent[0]
+    text = msg.get_body(preferencelist=("plain",)).get_content()
+    assert "יום קצר" in msg["Subject"] and "/100" not in msg["Subject"]
+    assert "עמוס" not in text and "/100" not in text and "אין ציון" in text
+
+
+def test_night_work_belongs_to_the_previous_day(db, settings):
+    """With DAY_START_HOUR=4 (default), work at 01:00 is part of yesterday's summary."""
+    yesterday = DAY - dt.timedelta(days=1)
+    night = dt.datetime.combine(DAY, dt.time(1, 0)).timestamp()
+    db.insert_samples(work(night, 70))
+    assert make_reports(db, settings).build(yesterday).active_minutes == 70
+    assert not make_reports(db, settings).build(DAY).has_data
+    settings.day_start_hour = 0
+    assert not make_reports(db, settings).build(yesterday).has_data
+
+
+def test_breaks_are_counted_per_work_day(db, settings):
+    night = dt.datetime.combine(DAY, dt.time(1, 0)).timestamp()
+    db.insert_samples(work(night - 3600, 50))
+    assert service(db, settings, night - 600).log_break(BreakIn(kind="walk")).data["breaks_logged_today"] == 1
+    assert service(db, settings, night).log_break(BreakIn()).data["breaks_logged_today"] == 2

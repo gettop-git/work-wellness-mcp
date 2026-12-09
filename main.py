@@ -49,6 +49,10 @@ mcp = FastMCP(
         "they were, or for a summary of their day. Results contain facts plus a tone_hint: write "
         "the answer yourself, warmly and specifically, praising real achievements. Reply in the "
         "user's language."
+        + (" In Hebrew, address the user in the masculine form." if settings.user_gender == "male"
+           else " In Hebrew, address the user in the feminine form.")
+        + f" A work day starts at {settings.day_start_hour:02d}:00, so work after midnight belongs to "
+        "the previous day."
     ),
 )
 
@@ -195,10 +199,14 @@ Use when:
 - The user asks "how was my day?", "summarise my work today/yesterday".
 
 Inputs:
-- date: YYYY-MM-DD within the last year; empty for today.
+- date: YYYY-MM-DD within the last year; empty for the current work day (which starts at
+  DAY_START_HOUR, so at 01:00 it is still yesterday).
 
-Returns (ToolResult): data.wellness_score, data.active_minutes, data.longest_streak_minutes,
-data.achievements[{code,label_he}], data.tips[{code,label_he}], data.top_apps (max 5), data.tone_hint.
+Returns (ToolResult): data.wellness_score (null when data.short_day is true: too little work to
+judge), data.active_minutes (time at work incl. short pauses; every streak and focus block is part
+of it), data.input_minutes, data.longest_streak_minutes, data.focus_blocks and
+data.longest_focus_minutes (only blocks of 25+ minutes), data.achievements[{code,label_he}],
+data.tips[{code,label_he}], data.top_apps (max 5), data.tone_hint.
 ok=false with no_data when nothing was recorded that day.
 """)
 async def get_daily_summary(
@@ -208,8 +216,9 @@ async def get_daily_summary(
 
 
 @mcp.tool(description="""
-E-mail the daily summary to the address configured in REPORT_TO_EMAIL. (The tracker also sends
-it automatically every evening; use this only when the user explicitly asks to send it now.)
+E-mail the daily summary to the address configured in REPORT_TO_EMAIL. The tracker also sends
+it automatically once a day; use this only when the user explicitly asks to send it now.
+A manual send does not cancel the automatic report: that one still goes out with the full day.
 
 Inputs:
 - date: YYYY-MM-DD within the last year; empty for today.
@@ -230,7 +239,9 @@ async def send_daily_report(
 def current_settings() -> str:
     """Thresholds in use (no secrets): when breaks are suggested and how activity is sampled."""
     keys = ("sample_interval_sec", "idle_gap_min", "stretch_after_min", "walk_after_min",
-            "meal_after_min", "deep_focus_min", "notify_cooldown_min", "report_hour")
+            "meal_after_min", "deep_focus_min", "notify_cooldown_min", "notify_max_per_streak",
+            "day_start_hour", "report_mode", "report_hour", "min_report_active_min", "short_day_min",
+            "user_gender")
     data = {k: getattr(settings, k) for k in keys}
     data["email_configured"] = settings.email_configured
     return json.dumps(data, ensure_ascii=False, indent=2)

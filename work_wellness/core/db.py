@@ -93,11 +93,25 @@ class MoodRecord:
     note: str
 
 
-def day_bounds(day: dt.date) -> tuple[float, float]:
-    """Local-time start and end of a calendar day as unix timestamps."""
-    start = dt.datetime.combine(day, dt.time.min).timestamp()
-    end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min).timestamp()
+def day_bounds(day: dt.date, start_hour: int = 0) -> tuple[float, float]:
+    """Local-time start and end of a *work day* as unix timestamps.
+
+    A work day runs from start_hour to start_hour the next morning, so with
+    start_hour=4 a session at 01:30 belongs to the previous day.
+    """
+    start = dt.datetime.combine(day, dt.time(start_hour)).timestamp()
+    end = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(start_hour)).timestamp()
     return start, end
+
+
+def work_day_of(ts: float, start_hour: int = 0) -> dt.date:
+    """The work day a moment belongs to (see day_bounds)."""
+    return (dt.datetime.fromtimestamp(ts) - dt.timedelta(hours=start_hour)).date()
+
+
+# report_log.status values that mean "this day is settled, do not send automatically again".
+# "manual" (sent on request during the day) is deliberately not one of them.
+REPORT_DONE_STATUSES = ("sent", "no_data", "too_short", "skipped")
 
 
 class Database:
@@ -196,8 +210,14 @@ class Database:
             row = con.execute("SELECT MAX(ts) FROM activity").fetchone()
         return row[0] if row and row[0] is not None else None
 
-    def report_done(self, day: dt.date) -> bool:
-        """True once a day's report was sent, or found to have nothing to send."""
+    def report_status(self, day: dt.date) -> str | None:
         with self.connect() as con:
             row = con.execute("SELECT status FROM report_log WHERE day = ?", (day.isoformat(),)).fetchone()
-        return bool(row and row[0] in ("sent", "no_data"))
+        return row[0] if row else None
+
+    def report_done(self, day: dt.date) -> bool:
+        """True once the automatic report was sent, or the day was found to have nothing to send.
+
+        A manual send ("manual") does not count: the full automatic report still goes out.
+        """
+        return self.report_status(day) in REPORT_DONE_STATUSES

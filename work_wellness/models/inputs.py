@@ -53,5 +53,6 @@ class DayIn(BaseModel):
             raise ValueError("date must be within the last year")
         return v
 
-    def resolved(self) -> dt.date:
-        return self.date or dt.date.today()
+    def resolved(self, today: dt.date | None = None) -> dt.date:
+        """The requested date, or `today` (the current work day) when empty."""
+        return self.date or today or dt.date.today()

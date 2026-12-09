@@ -14,7 +14,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from work_wellness.core.db import Database
 
-from .conftest import T0, work
+from .conftest import DAY, T0, work
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_TOOLS = {"get_current_streak", "get_activity_report", "get_focus_insights", "suggest_break",
@@ -53,8 +53,8 @@ def test_calls_return_tool_results(tmp_path):
     db.insert_samples(work(T0, 30))
 
     async def steps(s):
-        return (_payload(await s.call_tool("get_daily_summary", {})),
-                _payload(await s.call_tool("send_daily_report", {})),
+        return (_payload(await s.call_tool("get_daily_summary", {"date": DAY.isoformat()})),
+                _payload(await s.call_tool("send_daily_report", {"date": DAY.isoformat()})),
                 _payload(await s.call_tool("log_mood", {"score": 5})),
                 (await s.list_prompts()).prompts,
                 (await s.list_resources()).resources)

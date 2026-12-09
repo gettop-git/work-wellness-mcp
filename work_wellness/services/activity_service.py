@@ -16,7 +16,7 @@ from typing import Callable
 
 from ..core import insights as I
 from ..core.categories import LABELS_HE
-from ..core.db import Database, day_bounds
+from ..core.db import Database, day_bounds, work_day_of
 from ..core.messages import notification_text
 from ..models.inputs import BreakIn, FocusIn, MoodIn, PeriodIn
 from ..models.result import ToolResult
@@ -76,6 +76,11 @@ class ActivityService:
         if last is None:
             return None
         return {"last_activity_at": _hhmm(last), "break_minutes": round((now - last) / 60, 1)}
+
+    def _today_bounds(self, now: float) -> tuple[float, float]:
+        """Start and end of the current work day (see DAY_START_HOUR)."""
+        h = self.settings.day_start_hour
+        return day_bounds(work_day_of(now, h), h)
 
     def _guard(self, fn, write: bool = False) -> ToolResult:
         try:
@@ -140,7 +145,7 @@ class ActivityService:
             if not any(s.active for s in samples):
                 return self._no_data(params.hours)
             f = I.focus_report(samples, now, self.th)
-            day_start, _ = day_bounds(dt.date.today())
+            day_start, _ = self._today_bounds(now)
             tired = I.fatigue(self.db.samples_between(day_start, now + 1), now, self.th)
             block = lambda b: None if b is None else {  # noqa: E731
                 "category": b.category, "label_he": LABELS_HE.get(b.category, b.category),
@@ -183,7 +188,7 @@ class ActivityService:
                 tone = "fine"
             else:
                 tone = "due"
-            note = notification_text(rec)
+            note = notification_text(rec, gender=self.settings.user_gender)
             _, warnings = self._tracker_status(now)
             return ToolResult.success({
                 "break_level": rec.level,
@@ -206,7 +211,7 @@ class ActivityService:
             state = I.current_streak(samples, now, self.th)
             worked = state.streak_minutes if state and not state.on_break else 0.0
             self.db.add_break(params.kind, params.minutes, ts=now)
-            start, end = day_bounds(dt.date.fromtimestamp(now))
+            start, end = self._today_bounds(now)
             today = len(self.db.breaks_between(start, end))
             on_time = 0 < worked <= self.th.stretch_min + 15
             return ToolResult.success({
@@ -223,7 +228,7 @@ class ActivityService:
         def run():
             now = self.clock()
             self.db.add_mood(params.score, params.note, ts=now)
-            start, end = day_bounds(dt.date.fromtimestamp(now))
+            start, end = self._today_bounds(now)
             scores = [m.score for m in self.db.moods_between(start, end)]
             return ToolResult.success({
                 "logged": {"score": params.score, "at": _hhmm(now)},

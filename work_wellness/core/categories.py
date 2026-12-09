@@ -40,7 +40,10 @@ def normalize_app(process_name: str) -> str:
 
 def categorize(process_name: str) -> str:
     app = normalize_app(process_name)
-    for category, names in CATEGORIES.items():
-        if app in names:
-            return category
+    # 64-bit builds add a suffix: pycharm64, idea64, webstorm64...
+    candidates = (app, app[:-2]) if app.endswith(("64", "32")) else (app,)
+    for name in candidates:
+        for category, names in CATEGORIES.items():
+            if name in names:
+                return category
     return "other"

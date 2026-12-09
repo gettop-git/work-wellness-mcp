@@ -12,6 +12,12 @@ Vocabulary
             ("work streak"). A gap longer than that is a break.
 - focus block: a stretch of one *category* of work (e.g. code) that tolerates
             short excursions (a quick look at the browser) without breaking.
+            Always inside one session.
+- active time: the time inside sessions, short pauses included (reading,
+            thinking). This is the one meaning of "worked N minutes"
+            everywhere, so a streak or a focus block can never be longer than
+            the day's active time. input_minutes counts only the 5-second
+            slices with keyboard or mouse input.
 """
 
 from __future__ import annotations
@@ -117,20 +123,30 @@ def current_streak(samples: list[Sample], now: float, th: Thresholds) -> StreakS
 
 @dataclass(frozen=True)
 class Usage:
-    active_minutes: float
+    active_minutes: float             # time inside sessions (see module docstring)
+    input_minutes: float              # 5-second slices with keyboard/mouse input only
     by_app: list[tuple[str, float]]
     by_category: list[tuple[str, float]]
 
 
 def usage(samples: list[Sample], th: Thresholds, top_n: int = 10) -> Usage:
+    """Where the active time went.
+
+    Inside a session, the time since the previous active sample is credited to
+    the app of the next one, so the per-app minutes add up to the active time
+    (and to the streaks) instead of telling a different story.
+    """
     per_app: Counter = Counter()
     per_cat: Counter = Counter()
-    for s in samples:
-        if s.active:
-            per_app[s.app] += th.interval_sec
-            per_cat[s.category] += th.interval_sec
+    for sess in sessions(samples, th):
+        prev_end = sess.start
+        for s in sess.samples:
+            per_app[s.app] += s.ts - prev_end
+            per_cat[s.category] += s.ts - prev_end
+            prev_end = s.ts
+    input_sec = sum(th.interval_sec for s in samples if s.active)
     to_min = lambda c: [(k, round(v / 60, 1)) for k, v in c.most_common(top_n)]  # noqa: E731
-    return Usage(round(sum(per_app.values()) / 60, 1), to_min(per_app), to_min(per_cat))
+    return Usage(round(sum(per_app.values()) / 60, 1), round(input_sec / 60, 1), to_min(per_app), to_min(per_cat))
 
 
 # ---------------------------------------------------------------- focus
@@ -149,7 +165,18 @@ class FocusBlock:
 
 
 def focus_blocks(samples: list[Sample], th: Thresholds) -> list[FocusBlock]:
-    """Stretches of one kind of work, tolerant to short excursions."""
+    """Stretches of one kind of work, tolerant to short excursions.
+
+    Blocks are found inside each session, so a break (idle gap or locked
+    screen) always ends a block, and no block is longer than its session.
+    """
+    blocks: list[FocusBlock] = []
+    for sess in sessions(samples, th):
+        blocks += _blocks_in(sess.samples, th)
+    return blocks
+
+
+def _blocks_in(samples: list[Sample], th: Thresholds) -> list[FocusBlock]:
     blocks: list[FocusBlock] = []
     cur: FocusBlock | None = None
     last_in_cat = 0.0
@@ -197,7 +224,8 @@ class FocusReport:
 
 def focus_report(samples: list[Sample], now: float, th: Thresholds) -> FocusReport:
     active = [s for s in samples if s.active]
-    active_min = len(active) * th.interval_sec / 60
+    input_min = len(active) * th.interval_sec / 60
+    active_min = sum(x.minutes for x in sessions(samples, th))
     switches = sum(
         1 for a, b in zip(active, active[1:])
         if a.app != b.app and (b.ts - a.ts) <= th.idle_gap_sec
@@ -226,9 +254,9 @@ def focus_report(samples: list[Sample], now: float, th: Thresholds) -> FocusRepo
         longest_block=longest,
         current_block=current,
         focus_score=score,
-        keys_per_min=round(keys / active_min, 1) if active_min else 0.0,
+        keys_per_min=round(keys / input_min, 1) if input_min else 0.0,
         backspace_ratio=round(sum(s.backspaces for s in active) / keys, 3) if keys else 0.0,
-        clicks_per_min=round(clicks / active_min, 1) if active_min else 0.0,
+        clicks_per_min=round(clicks / input_min, 1) if input_min else 0.0,
     )
 
 
@@ -360,7 +388,9 @@ class DailySummary:
     has_data: bool
     first_activity: str = ""
     last_activity: str = ""
-    active_minutes: float = 0.0
+    active_minutes: float = 0.0           # time inside sessions; >= every streak and focus block
+    input_minutes: float = 0.0            # of which with keyboard/mouse input
+    short_day: bool = False               # under short_day_min: no score, no praise, no tips
     sessions: int = 0
     longest_streak_minutes: float = 0.0
     long_streaks: int = 0                 # sessions longer than stretch_min + 10
@@ -370,11 +400,11 @@ class DailySummary:
     categories: list[tuple[str, float]] = field(default_factory=list)
     peak_hour: str = ""
     keys_per_min: float = 0.0
-    focus_blocks: int = 0
-    longest_focus_minutes: float = 0.0
+    focus_blocks: int = 0                 # blocks of MIN_FOCUS_BLOCK_MIN+ (not meetings)
+    longest_focus_minutes: float = 0.0    # the longest of those blocks; 0 when there are none
     longest_focus_category: str = ""
     focus_score: int = 0
-    wellness_score: int = 0               # 0-100, see wellness_score()
+    wellness_score: int | None = 0        # 0-100, see wellness_score(); None on a short day
     mood_average: float | None = None
     notifications: int = 0
     achievements: list[str] = field(default_factory=list)
@@ -400,7 +430,7 @@ def wellness_score(sess: list[Session], th: Thresholds, focus_score: int, breaks
 
 def daily_summary(day: dt.date, samples: list[Sample], manual_breaks: int, moods: list[int],
                   notifications: int, th: Thresholds, previous_best_focus: float = 0.0,
-                  top_n: int = 5) -> DailySummary:
+                  top_n: int = 5, short_day_min: float = 60) -> DailySummary:
     out = DailySummary(date=day.isoformat(), has_data=False, manual_breaks=manual_breaks,
                        notifications=notifications,
                        mood_average=round(sum(moods) / len(moods), 1) if moods else None)
@@ -420,6 +450,7 @@ def daily_summary(day: dt.date, samples: list[Sample], manual_breaks: int, moods
     out.has_data = True
     out.first_activity, out.last_activity = _hhmm(sess[0].start), _hhmm(end_ts)
     out.active_minutes = use.active_minutes
+    out.input_minutes = use.input_minutes
     out.sessions = len(sess)
     out.longest_streak_minutes = round(max(s.minutes for s in sess), 1)
     out.long_streaks = sum(1 for s in sess if s.minutes > th.stretch_min + 10)
@@ -429,10 +460,18 @@ def daily_summary(day: dt.date, samples: list[Sample], manual_breaks: int, moods
     out.peak_hour = f"{peak:02d}:00-{(peak + 1) % 24:02d}:00"
     out.keys_per_min = focus.keys_per_min
     out.focus_blocks = len(blocks)
-    if focus.longest_block:
-        out.longest_focus_minutes = round(focus.longest_block.minutes, 1)
-        out.longest_focus_category = focus.longest_block.category
+    if blocks:  # only blocks that were counted, so "0 sessions (longest 18 min)" cannot happen
+        longest = max(blocks, key=lambda b: b.minutes)
+        out.longest_focus_minutes = round(longest.minutes, 1)
+        out.longest_focus_category = longest.category
     out.focus_score = focus.focus_score
+
+    if out.active_minutes < short_day_min:
+        # Too little to judge: a score, praise or tips would be noise (or unfair).
+        out.short_day = True
+        out.wellness_score = None
+        return out
+
     out.wellness_score = wellness_score(sess, th, focus.focus_score, out.auto_breaks + manual_breaks)
 
     # Things to praise
@@ -444,7 +483,7 @@ def daily_summary(day: dt.date, samples: list[Sample], manual_breaks: int, moods
         out.achievements.append("healthy_rhythm")
     if manual_breaks >= 3:
         out.achievements.append("logged_breaks")
-    if out.wellness_score >= 80:
+    if out.wellness_score is not None and out.wellness_score >= 80:
         out.achievements.append("great_day")
 
     # Gentle tips

@@ -2,7 +2,7 @@
 
 A local MCP server that knows how you have been working, and helps Claude tell you when you have **honestly earned a break**.
 
-A small background tracker records *how much* you work (foreground app, keystroke/click counts, never what you type). The MCP server turns that into facts Claude can use: how long you have been working continuously, how focused you were, whether a break is due, and what deserves praise. The tracker also pops up break reminders and e-mails a daily summary every evening.
+A small background tracker records *how much* you work (foreground app, keystroke/click counts, never what you type). The MCP server turns that into facts Claude can use: how long you have been working continuously, how focused you were, whether a break is due, and what deserves praise. The tracker also pops up break reminders and e-mails a daily summary once a day.
 
 > "You've been coding for 1 h 02 min with almost no distractions, impressive focus. You've earned a 5-minute break: stand up, stretch your neck and shoulders."
 
@@ -29,7 +29,7 @@ A small background tracker records *how much* you work (foreground app, keystrok
 | Initiates? | yes: notifications, daily e-mail | no: answers requests only |
 | Talks to you | fixed, varied templates | through Claude, in its own words |
 
-**Why two processes?** An MCP server is passive: it only answers `tools/call` requests from the Host and lives only while the Host is open. Anything that must happen *on its own* (a reminder after 50 minutes, the 18:00 e-mail) must come from an always-on process. The SQLite file is the meeting point: the tracker writes, the server reads (WAL mode lets both work at the same time).
+**Why two processes?** An MCP server is passive: it only answers `tools/call` requests from the Host and lives only while the Host is open. Anything that must happen *on its own* (a reminder after 50 minutes, the daily e-mail) must come from an always-on process. The SQLite file is the meeting point: the tracker writes, the server reads (WAL mode lets both work at the same time).
 
 **Code computes, the model phrases.** Tools return structured facts (`streak_minutes`, `achievements`, `deserves_break`, …) plus a `tone_hint`. Claude writes the personal, warm message. The tracker's pop-ups use templates, because no model is involved there.
 
@@ -58,7 +58,7 @@ tracker/
   collectors.py               WindowsCollector (Win32 + pynput) behind a Collector interface
   notifier.py                 Windows toast via plyer, safe fallback
 scripts/seed_demo_data.py     try everything without the tracker
-tests/                        40 tests, including a real stdio end-to-end test
+tests/                        55 tests, including a real stdio end-to-end test
 ```
 
 ---
@@ -73,8 +73,8 @@ tests/                        40 tests, including a real stdio end-to-end test
 | `suggest_break` | none | Do I need (or deserve) a break, what kind, for how long? |
 | `log_break` | `kind`, `minutes` 1-180 | Record a break (also detected automatically after 5 idle minutes) |
 | `log_mood` | `score` 1-5, `note` | Record how I feel |
-| `get_daily_summary` | `date` (YYYY-MM-DD, empty = today) | How was my day? Score, achievements, tips |
-| `send_daily_report` | `date` | E-mail the summary now |
+| `get_daily_summary` | `date` (YYYY-MM-DD, empty = the current work day) | How was my day? Score, achievements, tips |
+| `send_daily_report` | `date` | E-mail the summary now (does not cancel the automatic report) |
 
 Also exposed: the resource `wellness://settings` (current thresholds, no secrets) and the prompt `end_of_day_review`.
 
@@ -89,13 +89,25 @@ Error codes: `invalid_input`, `no_data`, `db_read_failed`, `db_write_failed`, `e
 
 ### What the tracker notices
 
+- **Work days.** A work day runs from `DAY_START_HOUR` (04:00) to 04:00 the next morning, so work after midnight belongs to the evening before it.
 - **Continuous work and breaks.** More than 5 idle minutes, or 2+ minutes with the screen locked, is a break.
+- **Active time.** The time inside work streaks, short pauses included (reading, thinking). It is the one meaning of "worked N minutes" everywhere, so a streak or a focus block is never longer than the day's active time. `input_minutes` is the part with keyboard or mouse input.
 - **Kinds of work.** Code, terminal, browser, communication, meetings, documents, design.
-- **Focus blocks.** Long stretches of one kind of work. A quick glance at the browser (under 90 seconds) does not break them. Meetings never count as focus.
+- **Focus blocks.** Long stretches of one kind of work, inside one streak. A quick glance at the browser (under 90 seconds) does not break them. Meetings never count as focus. Only blocks of 25+ minutes are counted and reported.
 - **Context switching.** App switches per hour.
 - **Gentle fatigue signs.** Typing 35% slower than earlier today, or noticeably more corrections (Backspace/Delete counts).
 - **Break rules.** Stretch after 50 min, walk after 2 h, meal after 3 h. Stretches are *deferred* while a focus block is building (25-60 min) and during meetings. Once focus reaches 60 min, the reminder becomes **praise + an earned break**.
+- **Reminders back off.** An ignored reminder comes back after 20 minutes, then 30, and stops after 3 in the same streak (`NOTIFY_COOLDOWN_MIN`, `NOTIFY_BACKOFF`, `NOTIFY_MAX_PER_STREAK`). The eyes/wrists text matches its cause (slower typing vs. heavy mouse use).
 - **Daily achievements.** Deep focus, personal best (vs. the last 7 days), healthy rhythm with no marathons, logged breaks, great day.
+- **Short days.** Under `SHORT_DAY_MIN` (60) active minutes there is no score, praise or tips: too little to judge. Under `MIN_REPORT_ACTIVE_MIN` (30) no e-mail is sent.
+
+### When the daily e-mail is sent
+
+The tracker runs on your computer, so it can only send while the computer is on.
+
+- `REPORT_MODE=morning` (default): from `REPORT_HOUR` (09:00) the next day, the full report of the previous work day, night work included. If the computer is off or asleep then, it goes out as soon as it is back on (up to 2 days back; older missed days are skipped).
+- `REPORT_MODE=evening`: today's report from `REPORT_HOUR`. Work you do later that evening is not in it.
+- Sending the report yourself (`send_daily_report`) does not cancel the automatic one.
 
 ### Privacy
 
@@ -125,10 +137,19 @@ python -m tracker          # first time: with a console, to see any errors (Ctrl
 pythonw -m tracker         # normal use: in the background, no window
 ```
 
-Logs: `data\tracker.log`. To start it with Windows, press `Win+R`, type `shell:startup` and create a shortcut with:
+Logs: `data\tracker.log`.
 
-- Target: `C:\work-wellness-mcp\.venv\Scripts\pythonw.exe -m tracker`
-- Start in: `C:\work-wellness-mcp`
+#### Start the tracker with Windows
+
+1. Press `Win+R`, type `shell:startup` and press Enter. The Startup folder opens.
+2. Right-click an empty area → **New** → **Shortcut**.
+3. In *Type the location of the item*, paste (with your own path):
+   `C:\work-wellness-mcp\.venv\Scripts\pythonw.exe -m tracker`
+   → **Next**, name it `Work Wellness` → **Finish**.
+4. Right-click the new shortcut → **Properties**. In **Start in** put the project folder, `C:\work-wellness-mcp`. Without it, `-m tracker` is not found. → **OK**.
+5. Double-click the shortcut to start it now, and check `data\tracker.log` for `tracker started`.
+
+Notifications appear as **Work Wellness** (the tracker registers that name for itself under `HKEY_CURRENT_USER`, no admin rights needed).
 
 ### Try it without waiting for real data
 
@@ -138,6 +159,13 @@ python scripts\seed_demo_data.py --reset --days 3
 
 This creates two full past days plus a "live" day that ends right now, an hour into a deep-focus coding block. `suggest_break` will praise it and offer an earned break.
 
+> **Do not mix demo data with real data.** The seeder writes to the same `DB_PATH` as the tracker, and `--reset` deletes everything, real history included. To try the demo next to real data, point it at a separate file for that one command:
+> ```powershell
+> $env:DB_PATH = "data\demo.db"; python scripts\seed_demo_data.py --reset --days 3
+> Remove-Item Env:DB_PATH   # back to the real database in this window
+> ```
+> The server you test with needs the same `DB_PATH`. Stop the tracker before using `--reset` on the real file.
+
 ---
 
 ## Connecting to a Host
@@ -146,7 +174,7 @@ The server is the same for every Host. Only the Host's config changes. Use the *
 
 ### Claude Desktop
 
-`%APPDATA%\Claude\claude_desktop_config.json` (or Settings → Developer → Edit Config):
+The config file is `%APPDATA%\Claude\claude_desktop_config.json`. Newer versions of Claude Desktop no longer show **Edit Config** under Settings → Developer, so open it directly: press `Win+R`, type `%APPDATA%\Claude` and press Enter, then open `claude_desktop_config.json` in Notepad (create it if it is missing). If the folder is not there, Claude Desktop may be installed from the Microsoft Store: look under `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude`.
 
 ```json
 {
@@ -192,7 +220,7 @@ Inside a session, `/mcp` shows the server and its tools.
 npx @modelcontextprotocol/inspector C:\work-wellness-mcp\.venv\Scripts\python.exe C:\work-wellness-mcp\main.py
 ```
 
-Then **Connect → Tools → List Tools**, pick a tool, fill in the arguments, **Run Tool**. Try an invalid value (e.g. `hours: 500`) to see the validation.
+The Inspector opens in the browser. In the newer interface the server appears as a **card**: turn on its **connect toggle** (it turns green when connected), then open the **Tools** tab, press **List Tools**, pick a tool, fill in the arguments and **Run Tool**. In older versions the same steps are **Connect → Tools → List Tools**. If the card shows an error, check that *Command* is the venv's `python.exe` and *Arguments* is the full path to `main.py`. Try an invalid value (e.g. `hours: 500`) to see the validation.
 
 ### Automated tests
 
@@ -201,7 +229,7 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-40 tests: insight rules on synthetic data, services (including DB and SMTP failures), the tracker loop with a fake collector and clock, a **real stdio end-to-end test** that starts `main.py` like a Host does, and a guard that fails if anyone adds `print()` (it would corrupt the stdio protocol).
+55 tests: insight rules on synthetic data, services (including DB and SMTP failures), the tracker loop with a fake collector and clock, a **real stdio end-to-end test** that starts `main.py` like a Host does, and a guard that fails if anyone adds `print()` (it would corrupt the stdio protocol).
 
 ---
 
@@ -226,3 +254,7 @@ python -m pytest
 | `email_send_failed` | Wrong App Password or port. `error.details` holds the SMTP message. |
 | Server missing in Claude | Invalid JSON (trailing comma), wrong path, or packages installed outside the venv. Run `.venv\Scripts\python.exe main.py`: it should start silently and wait. Press Ctrl+C. |
 | UWP apps show as `applicationframehost` | A Windows limitation for some Store apps. Add it to `IGNORED_APPS` if needed. |
+| `disk I/O error` in `tracker.log` | The database is on a USB / SD / exFAT drive that slept or disconnected. Move the project, or just the database (`DB_PATH=C:\...\activity.db` in `.env`, after copying `activity.db` there with the tracker stopped), to an internal drive. |
+| `git` says `detected dubious ownership in repository` | Happens on exFAT/FAT32 drives, which do not store file owners. Mark the folder as safe: `git config --global --add safe.directory "E:/path/to/work-wellness-mcp"` (forward slashes), or `safe.directory '*'` to trust all folders. |
+| The report arrives at a different time each day | It is sent at `REPORT_HOUR` only if the computer is on; otherwise as soon as it is back. See *When the daily e-mail is sent*. |
+| Summary numbers seem to disagree | *Active time* includes short pauses, streaks and focus blocks are parts of it; *input_minutes* is only typing/mouse time. |

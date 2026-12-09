@@ -3,7 +3,8 @@
 Runs all day (start it with pythonw so there is no console window):
 - every SAMPLE_INTERVAL_SEC: read the collector and buffer one sample;
 - every 30 seconds: write the buffer to SQLite (fewer disk writes);
-- every minute: decide on a break notification, and on the daily e-mail;
+- every minute: decide on a break notification, and on the daily e-mail
+  (see check_report for when it is sent);
 - once a day: delete data older than RETENTION_DAYS.
 
 Why the notifications and e-mail live here and not in the MCP server: an MCP
@@ -28,7 +29,7 @@ if __package__ in (None, ""):  # allow "python tracker/tracker.py" as well as "p
 
 from work_wellness.core import insights as I
 from work_wellness.core.categories import categorize, normalize_app
-from work_wellness.core.db import Database, Sample
+from work_wellness.core.db import Database, Sample, day_bounds, work_day_of
 from work_wellness.core.messages import notification_text
 from work_wellness.models.inputs import DayIn
 from work_wellness.services.email_service import EmailService
@@ -41,6 +42,7 @@ log = logging.getLogger("tracker")
 FLUSH_EVERY_SEC = 30
 CHECK_EVERY_SEC = 60
 REPORT_RETRY_SEC = 30 * 60
+REPORT_CATCH_UP_DAYS = 2   # older missed reports are not sent: a stale e-mail helps nobody
 LOOKBACK_SEC = 14 * 3600
 
 
@@ -86,50 +88,80 @@ class Tracker:
     # ------------------------------------------------------------ periodic checks
 
     def check_break(self, now: float) -> tuple[str, str] | None:
-        """Show a break notification when one is due and the cooldown has passed."""
-        if not self.settings.notifications_enabled:
+        """Show a break notification when one is due.
+
+        Ignored reminders back off: after each one in the same work streak the
+        cooldown grows (20, 30, 45 minutes with the defaults), and after
+        NOTIFY_MAX_PER_STREAK reminders the tracker stays quiet until the next break.
+        """
+        st = self.settings
+        if not st.notifications_enabled:
             return None
+        samples = self.db.samples_between(now - LOOKBACK_SEC, now + 1)
+        state = I.current_streak(samples, now, self.th)
+        if state is None or state.on_break or state.session_start is None:
+            return None
+        in_streak = self.db.notifications_between(state.session_start, now + 1)
+        if st.notify_max_per_streak and in_streak >= st.notify_max_per_streak:
+            return None
+        cooldown = st.notify_cooldown_min * 60 * st.notify_backoff ** max(0, in_streak - 1)
         last = self.db.last_notification_ts()
-        if last is not None and now - last < self.settings.notify_cooldown_min * 60:
+        if last is not None and now - last < cooldown:
             return None
-        rec = I.recommend(self.db.samples_between(now - LOOKBACK_SEC, now + 1), now, self.th)
+        rec = I.recommend(samples, now, self.th)
         if rec is None:
             return None
-        text = notification_text(rec, self.rng)
+        text = notification_text(rec, self.rng, gender=st.user_gender)
         if text is None:
             return None
         self.notifier.notify(*text)
         self.db.add_notification(rec.level, text[1], ts=now)
         return text
 
-    def check_report(self, now: float) -> bool:
-        """Send the daily e-mail once a day after REPORT_HOUR.
+    # ------------------------------------------------------------ daily report
 
-        Also catches up on yesterday if the computer was off at report time.
+    def report_due_at(self, day: dt.date) -> float:
+        """When the automatic report of a work day may go out.
+
+        morning (default): REPORT_HOUR on the next calendar day, when the work
+        day, night work included, is complete. evening: REPORT_HOUR on the day
+        itself (later evening work is then not in the e-mail).
+        """
+        offset = 1 if self.settings.report_mode == "morning" else 0
+        return dt.datetime.combine(day + dt.timedelta(days=offset), dt.time(self.settings.report_hour)).timestamp()
+
+    def check_report(self, now: float) -> bool:
+        """Send the daily e-mail once per work day.
+
+        The tracker runs on this computer, so a report can only go out while
+        the computer is on: if it is off or asleep at the due time, the report
+        goes out as soon as it is back (at most REPORT_CATCH_UP_DAYS back).
+        Days with less than MIN_REPORT_ACTIVE_MIN of work are skipped.
         Failed attempts are retried every 30 minutes, not every minute.
         """
-        if not self.settings.email_configured or now - self._last_report_attempt < REPORT_RETRY_SEC:
+        st = self.settings
+        if not st.email_configured or now - self._last_report_attempt < REPORT_RETRY_SEC:
             return False
-        today = dt.date.fromtimestamp(now)
-        yesterday = today - dt.timedelta(days=1)
-        due = []
-        if not self.db.report_done(yesterday):
-            if self.reports.build(yesterday).has_data:
-                due.append(yesterday)
-            else:
-                self.db.mark_report(yesterday, "no_data")  # don't rebuild it every minute
-        if dt.datetime.fromtimestamp(now).hour >= self.settings.report_hour and not self.db.report_done(today):
-            due.append(today)
+        today = work_day_of(now, st.day_start_hour)
         sent_any = False
-        for day in due:
+        for back in range(REPORT_CATCH_UP_DAYS, -1, -1):
+            day = today - dt.timedelta(days=back)
+            if now < self.report_due_at(day) or self.db.report_done(day):
+                continue
+            day_over = now >= day_bounds(day, st.day_start_hour)[1]
+            summary = self.reports.build(day)
+            if not summary.has_data or summary.active_minutes < st.min_report_active_min:
+                if day_over:  # nothing more will come: settle it; otherwise look again later
+                    self.db.mark_report(day, "no_data" if not summary.has_data else "too_short")
+                    log.info("no report for %s: %.0f active minutes", day, summary.active_minutes)
+                else:
+                    self._last_report_attempt = now
+                continue
             self._last_report_attempt = now
-            result = self.reports.send(DayIn(date=day))
+            result = self.reports.send(DayIn(date=day), automatic=True)
             if result.ok:
                 sent_any = True
                 log.info("daily report for %s sent", day)
-            elif result.error and result.error.code == "no_data":
-                if day < today:  # today may still get data (evening work): retry later
-                    self.db.mark_report(day, "no_data")
             else:
                 log.warning("daily report for %s failed: %s", day, result.error)
         return sent_any
